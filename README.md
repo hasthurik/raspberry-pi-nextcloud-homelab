@@ -3,11 +3,12 @@
 ![Raspberry Pi 4](https://img.shields.io/badge/Raspberry%20Pi%204-A22846?style=for-the-badge&logo=raspberrypi&logoColor=white)
 ![Nextcloud](https://img.shields.io/badge/Nextcloud-0082C9?style=for-the-badge&logo=nextcloud&logoColor=white)
 ![MariaDB 11](https://img.shields.io/badge/MariaDB%2011-003545?style=for-the-badge&logo=mariadb&logoColor=white)
+![Redis 7](https://img.shields.io/badge/Redis%207-DC382D?style=for-the-badge&logo=redis&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 
-Пошаговое руководство и готовая Docker Compose конфигурация для развёртывания личного облачного хранилища **Nextcloud + MariaDB** на **Raspberry Pi 4**.
+Пошаговое руководство и готовая Docker Compose конфигурация для развёртывания личного облачного хранилища **Nextcloud + MariaDB + Redis + Cron** на **Raspberry Pi 4**.
 
-На текущем этапе настроена стабильная работа **внутри локальной сети** — доступ с ПК через браузер и со смартфона через официальное мобильное приложение. Удалённый доступ и расширение хранилища вынесены в [Roadmap](#roadmap).
+На текущем этапе настроена стабильная работа **внутри локальной сети** — доступ с ПК через браузер и со смартфона через официальное мобильное приложение. Удалённый доступ, HTTPS и подключение внешнего HDD вынесены в [Roadmap](#roadmap).
 
 ---
 
@@ -15,13 +16,15 @@
 
 - [Железо и окружение](#железо-и-окружение)
 - [Архитектура](#архитектура)
+- [Почему именно этот стек](#почему-именно-этот-стек)
 - [Структура проекта](#структура-проекта)
 - [Подготовка Raspberry Pi](#подготовка-raspberry-pi)
 - [Развёртывание Nextcloud](#развёртывание-nextcloud)
 - [Первичная настройка](#первичная-настройка)
 - [Подключение смартфона](#подключение-смартфона)
+- [Управление через Makefile](#управление-через-makefile)
 - [Мониторинг нагрузки](#мониторинг-нагрузки)
-- [Обслуживание: обновления и бэкапы](#обслуживание-обновления-и-бэкапы)
+- [Обслуживание: обновления, бэкапы и восстановление](#обслуживание-обновления-бэкапы-и-восстановление)
 - [Troubleshooting (Решение проблем)](#troubleshooting-решение-проблем)
 - [Roadmap](#roadmap)
 
@@ -41,16 +44,37 @@
 
 ## Архитектура
 
-```text
-[ ПК / Браузер ]       ──┐
-                         ├──► [ Роутер (LAN) ] ──► [ Raspberry Pi 4 (Docker) ]
-[ Телефон / Nextcloud ] ─┘                           ├── nextcloud-app (:8080 -> :80)
-                                                     └── nextcloud-db  (MariaDB 11)
+```mermaid
+flowchart LR
+    PC["ПК / Браузер"] --> Router["Роутер (LAN)"]
+    Phone["Смартфон / Nextcloud App"] --> Router
+    Router -->|HTTP :8080| App["nextcloud-app (Apache + PHP)"]
+
+    subgraph Pi["Raspberry Pi 4 (Docker Compose — nextcloud-net)"]
+        App --> DB["nextcloud-db (MariaDB 11)"]
+        App --> Redis["nextcloud-redis (Redis 7)"]
+        Cron["nextcloud-cron (/cron.sh)"] --> DB
+        Cron --> Redis
+    end
 ```
 
-- **`nextcloud-app`** — веб-приложение Nextcloud, проброшенное на порт `8080` хоста (настраивается в `.env`).
-- **`nextcloud-db`** — база данных MariaDB 11, доступная только внутри внутренней сети Docker Compose.
-- Все пользовательские данные (`data/`), файлы веб-приложения (`html/`) и база данных (`db/`) хранятся в локальных директориях рядом с `docker-compose.yml` и исключены из Git.
+- **`nextcloud-app`** — основной веб-интерфейс и WebDAV/API, доступный на порту `8080` хоста (настраивается через `.env`).
+- **`nextcloud-db`** — MariaDB 11 с `healthcheck`, доступная только внутри изолированной сети `nextcloud-net`.
+- **`nextcloud-redis`** — Redis 7 для кэширования и блокировок файлов (transactional file locking).
+- **`nextcloud-cron`** — отдельный контейнер для фоновых задач Nextcloud (`/cron.sh`), чтобы они не замедляли работу веб-интерфейса.
+
+---
+
+## Почему именно этот стек
+
+| Решение | Зачем |
+| :--- | :--- |
+| **Системный SSD вместо microSD** | База данных и кэш активно пишут на диск — обычные microSD быстро деградируют и тормозят на случайной записи. |
+| **MariaDB 11 вместо SQLite** | Встроенный SQLite плохо переносит одновременную загрузку фото с телефона и работу в браузере. |
+| **Redis + отдельный `cron`** | Ускоряют отклик интерфейса на ARM-процессоре Raspberry Pi и убирают типовые предупреждения безопасности/производительности в админке Nextcloud. |
+| **Healthcheck вместо `sleep 30`** | Контейнеры `app` и `cron` автоматически ждут полной готовности MariaDB и Redis перед стартом. |
+| **Проводной Ethernet (`eth0`) без Wi-Fi** | Стабильная гигабитная скорость в локальной сети, меньше задержек и лишнего нагрева платы. |
+| **Образ `nextcloud:stable-apache`** | Предсказуемые обновления в рамках стабильной ветки без риска случайного перехода на тестовые сборки. |
 
 ---
 
@@ -58,10 +82,14 @@
 
 ```text
 raspberry-pi-nextcloud-homelab/
-├── .env.example         # Шаблон переменных окружения
-├── .gitignore           # Исключение секретов и рабочих томов
+├── .env.example         # Шаблон переменных окружения и лимитов PHP
+├── .gitattributes       # Фиксация LF-переносов строк для Linux-скриптов
+├── .gitignore           # Исключение секретов, бэкапов и рабочих томов
 ├── LICENSE              # Лицензия MIT
-├── docker-compose.yml   # Описание сервисов Nextcloud и MariaDB
+├── Makefile             # Короткие команды управления стеком
+├── docker-compose.yml   # Сервисы Nextcloud, MariaDB, Redis и Cron
+├── scripts/
+│   └── backup.sh        # Скрипт консистентного бэкапа с ротацией
 └── README.md            # Документация и пошаговый гайд
 ```
 
@@ -85,7 +113,7 @@ sudo apt update && sudo apt upgrade -y
 
 ### 3. Отключение Wi-Fi (опционально, при работе по кабелю)
 
-Если Raspberry Pi подключена по Ethernet (`eth0`), встроенный Wi-Fi (`wlan0`) можно отключить для снижения энергопотребления и исключения лишних сетевых маршрутов:
+Если Raspberry Pi подключена по Ethernet (`eth0`), встроенный Wi-Fi (`wlan0`) можно отключить:
 
 ```bash
 sudo nmcli radio wifi off
@@ -127,7 +155,7 @@ cp .env.example .env
 nano .env
 ```
 
-Задайте надёжные пароли и укажите локальный IP-адрес вашей Raspberry Pi в `NEXTCLOUD_TRUSTED_DOMAINS`:
+Задайте надёжные пароли, укажите локальный IP-адрес вашей Raspberry Pi в `NEXTCLOUD_TRUSTED_DOMAINS` и при необходимости скорректируйте лимиты PHP (по умолчанию `512M` памяти и `2G` на загрузку одного файла — удобно для видео со смартфона):
 
 ```env
 MARIADB_ROOT_PASSWORD=ваш_надёжный_root_пароль
@@ -137,6 +165,9 @@ MARIADB_PASSWORD=ваш_надёжный_пароль_бд
 
 NEXTCLOUD_PORT=8080
 NEXTCLOUD_TRUSTED_DOMAINS=192.168.1.100 localhost
+
+PHP_MEMORY_LIMIT=512M
+PHP_UPLOAD_LIMIT=2G
 ```
 
 > [!IMPORTANT]
@@ -144,22 +175,17 @@ NEXTCLOUD_TRUSTED_DOMAINS=192.168.1.100 localhost
 
 ### 2. Запуск контейнеров
 
-> [!TIP]
-> Сначала запустите только контейнер `db` и дайте MariaDB ~30 секунд на первичную инициализацию и создание пользователя. Это избавит от ошибок подключения при первом старте Nextcloud.
+Благодаря встроенным `healthcheck` для MariaDB и Redis весь стек поднимается одной командой — Nextcloud сам дождётся готовности базы данных:
 
 ```bash
-docker compose up -d db
-sleep 30
-docker compose up -d app
+docker compose up -d
 ```
 
-Проверьте, что оба контейнера успешно запущены:
+Проверьте, что все четыре контейнера запущены и `db` / `redis` в статусе `healthy`:
 
 ```bash
-docker ps
+docker compose ps
 ```
-
-У `nextcloud-db` и `nextcloud-app` должен быть статус `Up`.
 
 ---
 
@@ -167,9 +193,10 @@ docker ps
 
 1. Откройте в браузере адрес `http://<IP_ВАШЕЙ_PI>:8080` (например, `http://192.168.1.100:8080`).
 2. Придумайте логин и пароль администратора Nextcloud.
-3. В разделе **«Хранилище и база данных»** выберите вкладку **MySQL/MariaDB** — параметры подключения подставятся автоматически из переменных окружения `.env`.
+3. В разделе **«Хранилище и база данных»** выберите вкладку **MySQL/MariaDB** — параметры подключения подставятся автоматически из `.env`.
 4. Нажмите **«Установить»** и дождитесь завершения инициализации.
-5. На экране установки рекомендуемых приложений (Office, Talk, Mail, Calendar и т.д.) нажмите **«Пропустить»**, чтобы не перегружать Raspberry Pi 4 лишними фоновыми задачами. Нужные приложения можно легко доустановить позже.
+5. На экране установки рекомендуемых приложений (Office, Talk, Mail, Calendar и т.д.) нажмите **«Пропустить»**, чтобы не перегружать Raspberry Pi 4 лишними фоновыми задачами. Нужные приложения можно доустановить позже.
+6. В **Настройки администратора → Основные настройки → Фоновые задания** убедитесь, что выбран режим **Cron** (за него отвечает контейнер `nextcloud-cron`).
 
 ---
 
@@ -182,6 +209,25 @@ docker ps
 
 ---
 
+## Управление через Makefile
+
+Для повседневной работы в проект добавлен `Makefile`:
+
+| Команда | Описание |
+| :--- | :--- |
+| `make help` | Показать список всех доступных команд |
+| `make up` | Запустить стек в фоне |
+| `make down` | Остановить контейнеры (данные на диске сохраняются) |
+| `make restart` | Перезапустить стек |
+| `make ps` | Показать статус контейнеров и `healthcheck` |
+| `make logs` | Смотреть логи в реальном времени |
+| `make stats` | Показать потребление CPU и RAM контейнерами |
+| `make update` | Скачать свежие образы, пересоздать контейнеры и очистить старые образы |
+| `make backup` | Запустить скрипт резервного копирования `./scripts/backup.sh` |
+| `make occ CMD="status"` | Выполнить произвольную команду `php occ` внутри контейнера |
+
+---
+
 ## Мониторинг нагрузки
 
 Проверять состояние Raspberry Pi и контейнеров можно встроенными утилитами:
@@ -190,7 +236,7 @@ docker ps
 # Общая нагрузка CPU и ОЗУ
 htop
 
-# Потребление ресурсов контейнерами в реальном времени
+# Потребление ресурсов контейнерами
 docker stats
 
 # Температура процессора
@@ -200,41 +246,54 @@ vcgencmd measure_temp
 vcgencmd get_throttled
 ```
 
-На базовом стеке (**Nextcloud + MariaDB**) в простое Raspberry Pi 4 (4 GB RAM) потребляет около **~500 MB RAM (~13%)** и **1–2% CPU**.
+На базовом стеке в простое Raspberry Pi 4 (4 GB RAM) потребляет около **~500–550 MB RAM (~14%)** и **1–2% CPU**.
 
 ---
 
-## Обслуживание: обновления и бэкапы
+## Обслуживание: обновления, бэкапы и восстановление
 
 ### Обновление контейнеров
 
 ```bash
-docker compose pull
-docker compose up -d
-```
-
-После обновления при необходимости удалите неиспользуемые старые образы:
-
-```bash
-docker image prune -f
+make update
+# или вручную:
+docker compose pull && docker compose up -d && docker image prune -f
 ```
 
 ### Резервное копирование
 
-Для консистентного бэкапа рекомендуется кратковременно включить режим обслуживания Nextcloud, сделать дамп базы данных и скопировать директории `data/` и `html/config/`:
+Скрипт [scripts/backup.sh](./scripts/backup.sh) автоматически включает режим обслуживания Nextcloud, делает сжатый дамп MariaDB (`db.sql.gz`), архивирует `html/config`, удаляет бэкапы старше 7 дней и **гарантированно** выключает режим обслуживания даже при ошибке (через `trap`).
+
+```bash
+# Сделать бэкап БД и конфигурации в ./backups/
+chmod +x ./scripts/backup.sh
+./scripts/backup.sh
+
+# Бэкап на внешний диск вместе с пользовательскими файлами data/ и хранением 14 дней
+BACKUP_DIR=/mnt/hdd/nextcloud-backups INCLUDE_DATA=true RETENTION_DAYS=14 ./scripts/backup.sh
+```
+
+Пример автоматического ночного бэкапа через `crontab -e` (каждый день в 03:30):
+
+```cron
+30 3 * * * /home/<USER>/raspberry-pi-nextcloud-homelab/scripts/backup.sh >> /home/<USER>/nextcloud-backup.log 2>&1
+```
+
+### Восстановление из бэкапа (Restore)
 
 ```bash
 # 1. Включить режим обслуживания
 docker exec -u www-data nextcloud-app php occ maintenance:mode --on
 
-# 2. Сделать дамп базы данных MariaDB
+# 2. Восстановить базу данных из дампа
 source .env
-docker exec nextcloud-db mariadb-dump --single-transaction -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" "$MARIADB_DATABASE" > nextcloud-db-backup.sql
+gunzip -c ./backups/<TIMESTAMP>/db.sql.gz | docker exec -i nextcloud-db mariadb -u"$MARIADB_USER" -p"$MARIADB_PASSWORD" "$MARIADB_DATABASE"
 
-# 3. Скопировать конфигурацию и файлы (например, на внешний диск)
-# rsync -Aavx ./data ./html/config ./nextcloud-db-backup.sql /mnt/backup/nextcloud/
+# 3. При необходимости восстановить конфигурацию
+tar -xzf ./backups/<TIMESTAMP>/config.tar.gz -C ./html
 
-# 4. Выключить режим обслуживания
+# 4. Пересканировать файлы (если восстанавливалась папка data/) и выключить режим обслуживания
+docker exec -u www-data nextcloud-app php occ files:scan --all
 docker exec -u www-data nextcloud-app php occ maintenance:mode --off
 ```
 
@@ -244,32 +303,34 @@ docker exec -u www-data nextcloud-app php occ maintenance:mode --off
 
 ### Ошибка `SQLSTATE[HY000] [1130] Host '...' is not allowed to connect to this MariaDB server`
 
-Возникает, если контейнер `nextcloud-app` обратился к базе раньше, чем MariaDB завершила первичную инициализацию пользователя.
+Возникает, если база данных инициализировалась не до конца или в `.env` менялись пароли уже после первого запуска.
 
-**Решение:**
+**Решение (для чистой переустановки БД):**
 
 ```bash
 docker compose down
 sudo rm -rf db
-docker compose up -d db
-sleep 30
-
-# Убедитесь, что в логах появилась строка "ready for connections"
-docker logs nextcloud-db | tail -n 10
-
-docker compose up -d app
+docker compose up -d
 ```
 
-Также проверьте, что в веб-установщике Nextcloud выбрана вкладка **MySQL/MariaDB**, а не `PostgreSQL` или `SQLite`.
+Проверьте логи MariaDB (`docker logs nextcloud-db | tail -n 20`) и убедитесь, что в веб-установщике Nextcloud выбрана вкладка **MySQL/MariaDB**, а не `PostgreSQL` или `SQLite`.
 
 ### Ошибка `Access through untrusted domain`
 
-Появляется, если вы открываете Nextcloud по новому IP-адресу или локальному домену, не указанному при установке.
+Появляется, если вы открываете Nextcloud по новому IP-адресу или домену, не указанному при установке.
 
-**Решение:** добавьте новый адрес в доверенные домены через `occ`:
+**Решение:** добавьте адрес в доверенные домены через `occ`:
 
 ```bash
-docker exec -u www-data nextcloud-app php occ config:system:set trusted_domains 2 --value="192.168.1.100"
+make occ CMD='config:system:set trusted_domains 2 --value="192.168.1.100"'
+```
+
+### Nextcloud «завис» в режиме обслуживания (`Maintenance mode`)
+
+Если резервное копирование или обновление прервалось принудительно (например, отключилось питание), выключите режим вручную:
+
+```bash
+make occ CMD="maintenance:mode --off"
 ```
 
 ---
@@ -278,6 +339,8 @@ docker exec -u www-data nextcloud-app php occ config:system:set trusted_domains 
 
 - [x] Развёртывание Nextcloud + MariaDB в Docker на системном SSD
 - [x] Проверка доступа в локальной сети (ПК + мобильное приложение)
-- [ ] Настройка удалённого доступа (VPN / Tailscale или WireGuard без покупки статического IP)
+- [x] Добавление Redis-кэша, фонового `cron`, `healthcheck` и скрипта бэкапа с ротацией
+- [ ] Настройка удалённого доступа (Tailscale или WireGuard без покупки статического IP)
 - [ ] Подключение внешнего HDD и перенос папки `data/`
-- [ ] Настройка HTTPS и локального reverse proxy (Nginx / Caddy) для домашней сети
+- [ ] Настройка HTTPS и локального reverse proxy (Caddy / Nginx Proxy Manager)
+- [ ] Замеры скорости копирования по LAN и добавление скриншотов в README
