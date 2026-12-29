@@ -1,28 +1,34 @@
 # Raspberry Pi 4 Nextcloud Homelab
 
-![Raspberry Pi 4](https://img.shields.io/badge/Raspberry%20Pi%204-A22846?style=for-the-badge&logo=raspberrypi&logoColor=white)
+![Raspberry Pi 4 / 5](https://img.shields.io/badge/Raspberry%20Pi%204%20%2F%205-A22846?style=for-the-badge&logo=raspberrypi&logoColor=white)
 ![Raspberry Pi OS Lite 64-bit](https://img.shields.io/badge/RPi%20OS%20Lite-64--bit-C51A4A?style=for-the-badge&logo=raspberrypi&logoColor=white)
 ![Nextcloud](https://img.shields.io/badge/Nextcloud-0082C9?style=for-the-badge&logo=nextcloud&logoColor=white)
 ![MariaDB 11](https://img.shields.io/badge/MariaDB%2011-003545?style=for-the-badge&logo=mariadb&logoColor=white)
 ![Redis 7](https://img.shields.io/badge/Redis%207-DC382D?style=for-the-badge&logo=redis&logoColor=white)
 ![Docker Compose](https://img.shields.io/badge/Docker%20Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 
-Пошаговый гайд, который можно просто повторить по пунктам: скопировать команды по порядку и поднять личное облачное хранилище **Nextcloud + MariaDB + Redis** на **Raspberry Pi 4** в локальной сети (доступ с ПК и со смартфона).
+Этот гайд — для тех, кто хочет поднять **собственное домашнее облачное хранилище** (аналог Google Диска или Яндекс Диска у себя дома, без подписок и сторонних серверов) на базе **Nextcloud**.
+
+Инструкция написана так, чтобы её можно было просто повторить по пунктам: скопировать команды по порядку и получить рабочее облако в локальной сети с доступом с ПК и со смартфона. Все Docker-образы (`Nextcloud`, `MariaDB`, `Redis`) скачиваются с **официального Docker Hub** — в этом репозитории хранятся только готовые конфиги и вспомогательные скрипты.
 
 ---
 
-## Что использовано
+## Что понадобится
 
-- **Плата:** Raspberry Pi 4 (4 GB RAM)
-- **Диск:** системный SSD 480 GB
-- **ОС:** **Raspberry Pi OS Lite (64-bit)** (без графического интерфейса, управление по SSH)
-- **Сеть:** кабель Ethernet (`eth0`), Wi-Fi (`wlan0`) отключён
+- **Сервер:** **Raspberry Pi 4** или **Raspberry Pi 5** — рекомендуется версия **от 4 GB RAM** (на 2 GB тоже запустится, но под нагрузкой и при загрузке фото памяти будет впритык).
+- **Накопитель:** **SSD от 256 GB** + **USB 3.0 → SATA / NVMe переходник** (или внешний корпус).
+  - *Почему SSD, а не microSD:* база данных и кэш постоянно пишут на диск, обычные карты памяти быстро изнашиваются и тормозят. У SSD от 256 GB заметно выше ресурс перезаписи (TBW) и скорость.
+  - В дальнейшем к Raspberry Pi можно дополнительно подключить один или несколько внешних **HDD** под архив фото, видео и резервные копии.
+- **Операционная система:** рекомендуется **Raspberry Pi OS Lite (64-bit)** — версия без графического рабочего стола. Она почти не тратит ОЗУ и CPU на интерфейс, оставляя максимум ресурсов облаку (управление идёт по SSH). При желании можно использовать и обычную Raspberry Pi OS с рабочим столом, Ubuntu Server или любой другой Debian-based Linux — команды ниже подойдут и для них.
+- **Сеть:** роутер и патч-корд (кабель Ethernet `eth0`).
+
+> **Мой тестовый стенд, на котором проверен гайд:** Raspberry Pi 4 (4 GB RAM), системный SSD 480 GB, Raspberry Pi OS Lite (64-bit), проводное подключение `eth0` (Wi-Fi отключён).
 
 ---
 
 ## Пошаговая установка (Шаг 1 → Шаг 7)
 
-Идите строго по шагам сверху вниз. Если какой-то шаг у вас уже сделан — рядом указано, когда его можно пропустить.
+Идите строго по шагам сверху вниз. Если какой-то шаг у вас уже выполнен — в начале пункта указано, когда его можно пропустить.
 
 ### Шаг 1. Подключитесь по SSH и обновите систему
 
@@ -83,15 +89,133 @@ docker --version && docker compose version
 
 ---
 
-### Шаг 4. Скачайте проект и заполните `.env`
+### Шаг 4. Подготовьте `docker-compose.yml` и `.env`
 
-Клонируйте репозиторий и создайте файл настроек из шаблона:
+> Все образы (`nextcloud:stable-apache`, `mariadb:11`, `redis:7-alpine`) скачиваются напрямую с **официального Docker Hub**. Выберите удобный способ получить конфиги:
+
+#### Вариант А (быстрый — клонировать этот репозиторий)
+
+Сразу получите готовые `docker-compose.yml`, `.env.example`, `Makefile` и скрипт бэкапа `scripts/backup.sh`:
 
 ```bash
 git clone https://github.com/hasthurik/raspberry-pi-nextcloud-homelab.git
 cd raspberry-pi-nextcloud-homelab
 cp .env.example .env
 ```
+
+#### Вариант Б (без клонирования — создать файлы вручную)
+
+<details>
+<summary><b>Показать команды для ручного создания <code>docker-compose.yml</code> и <code>.env</code></b></summary>
+
+```bash
+mkdir -p ~/nextcloud && cd ~/nextcloud
+```
+
+Создайте `docker-compose.yml`:
+
+```bash
+cat <<'EOF' > docker-compose.yml
+services:
+  db:
+    image: mariadb:11
+    container_name: nextcloud-db
+    restart: unless-stopped
+    command: --transaction-isolation=READ-COMMITTED --binlog-format=ROW
+    volumes:
+      - ./db:/var/lib/mysql
+    environment:
+      - MARIADB_ROOT_PASSWORD=${MARIADB_ROOT_PASSWORD}
+      - MARIADB_DATABASE=${MARIADB_DATABASE}
+      - MARIADB_USER=${MARIADB_USER}
+      - MARIADB_PASSWORD=${MARIADB_PASSWORD}
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks:
+      - nextcloud-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: nextcloud-redis
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - nextcloud-net
+
+  app:
+    image: nextcloud:stable-apache
+    container_name: nextcloud-app
+    restart: unless-stopped
+    ports:
+      - "${NEXTCLOUD_PORT:-8080}:80"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./html:/var/www/html
+      - ./data:/var/www/html/data
+    environment:
+      - MYSQL_HOST=db
+      - MYSQL_DATABASE=${MARIADB_DATABASE}
+      - MYSQL_USER=${MARIADB_USER}
+      - MYSQL_PASSWORD=${MARIADB_PASSWORD}
+      - REDIS_HOST=redis
+      - NEXTCLOUD_TRUSTED_DOMAINS=${NEXTCLOUD_TRUSTED_DOMAINS}
+      - PHP_MEMORY_LIMIT=${PHP_MEMORY_LIMIT:-512M}
+      - PHP_UPLOAD_LIMIT=${PHP_UPLOAD_LIMIT:-2G}
+    networks:
+      - nextcloud-net
+
+  cron:
+    image: nextcloud:stable-apache
+    container_name: nextcloud-cron
+    restart: unless-stopped
+    entrypoint: /cron.sh
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./html:/var/www/html
+      - ./data:/var/www/html/data
+    networks:
+      - nextcloud-net
+
+networks:
+  nextcloud-net:
+    driver: bridge
+EOF
+```
+
+Создайте `.env`:
+
+```bash
+cat <<'EOF' > .env
+MARIADB_ROOT_PASSWORD=CHANGE_ME_ROOT_PASS
+MARIADB_DATABASE=nextcloud
+MARIADB_USER=nextcloud
+MARIADB_PASSWORD=CHANGE_ME_DB_PASS
+NEXTCLOUD_PORT=8080
+NEXTCLOUD_TRUSTED_DOMAINS=192.168.1.100 localhost
+PHP_MEMORY_LIMIT=512M
+PHP_UPLOAD_LIMIT=2G
+EOF
+```
+
+</details>
+
+#### Заполнение `.env`
 
 Откройте `.env`:
 
@@ -112,7 +236,7 @@ NEXTCLOUD_TRUSTED_DOMAINS=192.168.1.100 localhost
 Сохраните файл в `nano`: `Ctrl + O` → `Enter` → `Ctrl + X`.
 
 > [!NOTE]
-> В `.env` также заданы лимиты `PHP_MEMORY_LIMIT=512M` и `PHP_UPLOAD_LIMIT=2G`, чтобы без проблем загружать крупные видео со смартфона. При необходимости их можно увеличить.
+> В `.env` уже заданы лимиты `PHP_MEMORY_LIMIT=512M` и `PHP_UPLOAD_LIMIT=2G`, чтобы без проблем загружать крупные видео со смартфона. При необходимости их можно увеличить.
 
 ---
 
@@ -124,7 +248,7 @@ NEXTCLOUD_TRUSTED_DOMAINS=192.168.1.100 localhost
 docker compose up -d
 ```
 
-При первом запуске Docker скачает образы и автоматически дождётся готовности MariaDB и Redis (благодаря `healthcheck`), после чего запустит Nextcloud. Обычно это занимает 1–2 минуты.
+При первом запуске Docker скачает официальные образы с Docker Hub и автоматически дождётся готовности MariaDB и Redis (благодаря `healthcheck`), после чего запустит Nextcloud. Обычно это занимает 1–2 минуты.
 
 Проверьте статус контейнеров:
 
@@ -142,7 +266,7 @@ docker compose ps
 2. Придумайте **логин и пароль администратора** Nextcloud.
 3. Раскройте раздел **«Хранилище и база данных»** и выберите вкладку **MySQL/MariaDB** — поля подключения уже заполнены из `.env`.
 4. Нажмите **«Установить»** и подождите 1–2 минуты.
-5. На экране выбора рекомендуемых приложений (Office, Talk, Mail и т.д.) нажмите **«Пропустить»**, чтобы не перегружать Raspberry Pi 4.
+5. На экране выбора рекомендуемых приложений (Office, Talk, Mail и т.д.) нажмите **«Пропустить»**, чтобы не перегружать Raspberry Pi.
 6. Откройте **Настройки администратора → Основные настройки → Фоновые задания** и убедитесь, что выбран пункт **Cron**.
 
 ---
@@ -162,7 +286,7 @@ docker compose ps
 
 ### Быстрые команды (`Makefile`)
 
-Находясь в папке проекта, можно использовать короткие команды вместо длинных `docker compose`:
+Если вы клонировали репозиторий (Вариант А), в папке проекта доступны короткие команды:
 
 | Команда | Что делает |
 | :--- | :--- |
@@ -185,7 +309,7 @@ vcgencmd measure_temp   # температура процессора
 vcgencmd get_throttled  # проверка троттлинга и питания (норма: 0x0)
 ```
 
-В простое стек потребляет примерно **~500–550 MB RAM (~14%)** и **1–2% CPU**.
+В простое стек на Raspberry Pi 4 (4 GB RAM) потребляет примерно **~500–550 MB RAM (~14%)** и **1–2% CPU**.
 
 ### Резервное копирование и восстановление
 
@@ -251,7 +375,7 @@ docker compose up -d
 Появляется при открытии Nextcloud по новому IP-адресу или домену, которого не было в `.env` при установке:
 
 ```bash
-make occ CMD='config:system:set trusted_domains 2 --value="192.168.1.100"'
+docker exec -u www-data nextcloud-app php occ config:system:set trusted_domains 2 --value="192.168.1.100"
 ```
 
 </details>
@@ -262,7 +386,7 @@ make occ CMD='config:system:set trusted_domains 2 --value="192.168.1.100"'
 Если во время бэкапа или обновления пропало питание, выключите режим вручную:
 
 ```bash
-make occ CMD="maintenance:mode --off"
+docker exec -u www-data nextcloud-app php occ maintenance:mode --off
 ```
 
 </details>
@@ -277,7 +401,7 @@ flowchart LR
     Phone["Смартфон / Nextcloud App"] --> Router
     Router -->|HTTP :8080| App["nextcloud-app (Apache + PHP)"]
 
-    subgraph Pi["Raspberry Pi 4 (Docker Compose — nextcloud-net)"]
+    subgraph Pi["Raspberry Pi (Docker Compose — nextcloud-net)"]
         App --> DB["nextcloud-db (MariaDB 11)"]
         App --> Redis["nextcloud-redis (Redis 7)"]
         Cron["nextcloud-cron (/cron.sh)"] --> DB
@@ -285,8 +409,8 @@ flowchart LR
     end
 ```
 
-- **Raspberry Pi OS Lite (64-bit):** без рабочего стола тратится минимум ОЗУ и CPU — почти все 4 GB доступны контейнерам.
-- **Системный SSD вместо microSD:** база данных и кэш активно пишут на диск, microSD в таком режиме быстро изнашиваются.
+- **Raspberry Pi OS Lite (64-bit):** без рабочего стола тратится минимум ОЗУ и CPU — почти вся память доступна контейнерам.
+- **Системный SSD от 256 GB вместо microSD:** база данных и кэш активно пишут на диск, microSD в таком режиме быстро изнашиваются.
 - **MariaDB 11 вместо SQLite:** уверенно держит одновременную загрузку фото с телефона и работу через браузер.
 - **Redis 7 + отдельный `cron`:** ускоряют интерфейс и убирают фоновые тормоза.
 - **Healthcheck в Docker Compose:** избавляет от ручных пауз (`sleep`) и ошибок при первом старте.
